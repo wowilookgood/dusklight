@@ -24,6 +24,9 @@
 #include "dusk/ui/mods_window.hpp"
 #include "dusk/ui/ui.hpp"
 #include "dusk/utilities.hpp"
+#if defined(__SWITCH__)
+#include "dusk/switch_native_loader.hpp"
+#endif
 
 #include <borealis/io.hpp>
 #include <borealis/update.hpp>
@@ -261,6 +264,34 @@ bool ModLoader::activate_mod(LoadedMod& mod) {
         runtime.providerContext = record->provider->context.get();
     }
 
+#if defined(__SWITCH__)
+    // Switch 2: a module loaded from the card runs its constructors now, the first time it is activated, and both
+    // steps are marked for the boot guard: a crash in either quarantines it. A disabled mod never runs any code.
+    auto* bootGuard = switchelf::boot_guard();
+    if (mod.native && mod.native->handle) {
+        if (bootGuard != nullptr) {
+            bootGuard->enter(mod.metadata.id, guard::Stage::Constructors);
+        }
+        std::string why;
+        log::write(mod.metadata.id, LOG_LEVEL_INFO, "running constructors");
+        const bool constructed = mod.native->handle->RunDeferredInitializers(why);
+        if (bootGuard != nullptr) {
+            bootGuard->leave();
+        }
+        if (!constructed) {
+            if (bootGuard != nullptr) {
+                bootGuard->report({mod.metadata.id, guard::Category::ConstructorFailure,
+                    std::string(guard::stage_code(guard::Stage::Constructors)), why});
+            }
+            fail_mod(mod, MOD_ERROR, why);
+            deactivate_mod(mod);
+            return false;
+        }
+    }
+    if (bootGuard != nullptr && mod.native) {
+        bootGuard->enter(mod.metadata.id, guard::Stage::Initialize);
+    }
+#endif
     const char* initializeName = mod.native ? "mod_initialize" : "runtime activate";
     log::write(mod.metadata.id, LOG_LEVEL_TRACE, "calling {}", initializeName);
     try {
@@ -281,6 +312,15 @@ bool ModLoader::activate_mod(LoadedMod& mod) {
         fail_mod(mod, MOD_ERROR, fmt::format("Unknown exception in {}", initializeName));
     }
 
+#if defined(__SWITCH__)
+    if (bootGuard != nullptr && mod.native) {
+        bootGuard->leave();
+        if (!mod.active) {
+            bootGuard->report({mod.metadata.id, guard::Category::InitializeFailure,
+                std::string(guard::stage_code(guard::Stage::Initialize)), mod.failureReason});
+        }
+    }
+#endif
     warn_unpublished_deferred_exports(mod);
 
     if (!mod.active) {
@@ -359,6 +399,13 @@ void ModLoader::init() {
 
     std::error_code ec;
 
+#if defined(__SWITCH__)
+    // Safe mode: read what the previous boot left before any mod is touched; a crash is attributed to its mod.
+    if (switchelf::start(m_searchDirs.front().path).withoutMods) {
+        Log.warn("starting without mods: {}", switchelf::startup().withoutModsReason);
+        return;
+    }
+#endif
     // Stale libs from previous sessions (see load_native).
     fs::remove_all(m_cacheDir, ec);
 
@@ -535,6 +582,16 @@ bool ModLoader::can_update(const LoadedMod& mod) const {
 }
 
 void ModLoader::notify_mod_failure(LoadedMod& mod, bool firstFailure) {
+#if defined(__SWITCH__)
+    // A mod that had started and then failed after the boot window is quarantined on disk now, before any
+    // teardown (boot_guard.hpp).
+    if (firstFailure && m_startupComplete && mod.initialized) {
+        if (auto* bootGuard = switchelf::boot_guard()) {
+            bootGuard->record_runtime_failure(
+                {mod.metadata.id, guard::Category::RuntimeFailure, "runtime", mod.failureReason});
+        }
+    }
+#endif
     if (firstFailure) {
         m_pendingFailures.push_back(mod.metadata.name);
     }
@@ -757,6 +814,12 @@ void ModLoader::apply_lifecycle_change(
 
 void ModLoader::on_enabled_changed(LoadedMod& mod) {
     svc::config_mark_dirty();
+#if defined(__SWITCH__)
+    // Turning a mod off or on again acknowledges a crash: it is tried again when next loaded.
+    if (auto* bootGuard = switchelf::boot_guard()) {
+        bootGuard->release(mod.metadata.id);
+    }
+#endif
     if (mod.loadFailed) {
         if (!mod.cvarIsEnabled->getValue()) {
             mod.loadFailed = false;
@@ -1237,6 +1300,15 @@ void ModLoader::apply_pending_requests() {
 void ModLoader::tick() {
     svc::modules_frame_begin();
     apply_pending_requests();
+#if defined(__SWITCH__)
+    // Boot is over 600 frames after the mods started: a later crash is not a boot loop (boot_guard.hpp).
+    static int s_bootTicks = 0;
+    if (m_startupComplete && s_bootTicks < 600 && ++s_bootTicks == 600) {
+        if (auto* bootGuard = switchelf::boot_guard()) {
+            bootGuard->end_boot();
+        }
+    }
+#endif
 
     for (auto& mod : mods()) {
         if (!mod.active || (!mod.native && !mod.runtime.has_value())) {
@@ -1279,6 +1351,12 @@ void ModLoader::shutdown() {
     m_mods.clear();
     drain_retired_natives();
     svc::modules_shutdown();
+#if defined(__SWITCH__)
+    // A clean exit is not a boot crash: two quick quits before the boot window ends must not mean safe mode.
+    if (auto* bootGuard = switchelf::boot_guard()) {
+        bootGuard->end_boot();
+    }
+#endif
     Log.info("all mods unloaded");
 }
 

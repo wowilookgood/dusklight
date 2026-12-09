@@ -250,6 +250,9 @@ if (DUSK_HAS_FUNCHOOK)
     list(APPEND _fetch_content_deps funchook)
 endif ()
 FetchContent_MakeAvailable(${_fetch_content_deps})
+if (NINTENDO_SWITCH AND DUSK_HAS_FUNCHOOK)
+    hen_funchook_os_layer()  # kaiHEN code memory instead of mmap (hen/cmake/Dusklight.cmake)
+endif ()
 
 if (DUSK_HAS_FUNCHOOK AND APPLE)
     target_sources(funchook-static PRIVATE src/dusk/mods/loader/code_patch_macos.cpp)
@@ -362,6 +365,9 @@ endif ()
 set(_dusklight_all_files src/dusk/main.cpp ${GAME_BASE_FILES} ${GAME_DEBUG_FILES})
 set(DUSK_INTERNAL_FILES ${_dusklight_all_files})
 list(FILTER DUSK_INTERNAL_FILES INCLUDE REGEX "^src/dusk/")
+if (NINTENDO_SWITCH AND DUSK_ENABLE_CODE_MODS)
+    include(hen/cmake/ModSources.cmake)  # ELF loader sources; NativeModule over it instead of dlopen
+endif ()
 set(GAME_FILES ${_dusklight_all_files})
 list(FILTER GAME_FILES EXCLUDE REGEX "^src/dusk/")
 
@@ -386,7 +392,7 @@ target_include_directories(dusklight PRIVATE ${miniz_SOURCE_DIR})
 target_link_libraries(dusklight PRIVATE dusk_internal aurora::main ${GAME_LIBS} ${JSYSTEM_LINK_LIBRARIES})
 target_precompile_headers(dusklight PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/include/dusk_pch.hpp>")
 
-if (DUSK_ENABLE_CODE_MODS)
+if (DUSK_ENABLE_CODE_MODS AND NOT NINTENDO_SWITCH)  # Switch 2: hen/cmake/SymbolManifestSwitch.cmake
     include(cmake/SymbolManifest.cmake)
     if (WIN32)
         # Game ABI exports & import library for mod linking
@@ -399,7 +405,7 @@ endif ()
 
 # Hook reliability: prevent auto-inlining, guarantee patchable function entries,
 # and disable identical-code folding for game functions.
-if (DUSK_ENABLE_CODE_MODS)
+if (DUSK_ENABLE_CODE_MODS AND NOT NINTENDO_SWITCH)  # Switch 2: the lighter flags below
     set(DUSK_GAME_ABI_INLINE_OPTIONS)
     if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
         if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -482,6 +488,7 @@ elseif (ANDROID)
     setup_android_exports(dusklight)
 elseif (NINTENDO_SWITCH)
     hen_dusklight_nro(dusklight)
+    hen_dusklight_mods(dusklight)
 elseif (UNIX)
     target_link_options(dusklight PRIVATE -rdynamic)
 endif ()
@@ -541,7 +548,7 @@ endif ()
 
 include(cmake/ModSDK.cmake)
 
-if (DUSK_ENABLE_CODE_MODS AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+if (DUSK_ENABLE_CODE_MODS AND NOT NINTENDO_SWITCH AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_custom_target(dusklight_mods) # Aggregate target for all in-tree mods
     add_subdirectory(mods/luau_runtime)
     add_subdirectory(mods/template_mod)

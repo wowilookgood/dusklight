@@ -294,6 +294,9 @@ static void release_thread_stacks(void) {
 	hen_app_trace("hen: exit: thread stacks left to the loader\n");
 }
 
+// hen_mod_release.c: absent in builds without code mods.
+__attribute__((weak)) void hen_release_mod_code(void);
+
 int hen_cond_end_waiting(void);    // hen_cond.c
 void hen_file_defer_finish(void);  // hen_file_defer.c
 
@@ -322,6 +325,18 @@ static void last_cleanup(void) {
 		hen_app_trace(line);
 	}
 	report_threads("at exit");
+	// Mod code: unmapped only when every thread has stopped, so nothing runs in a mod image or a hook trampoline.
+	// hen_release_mod_code also refuses while a hook is still installed (game .text would branch into an arena).
+	if (hen_release_mod_code != NULL) {
+		const int alive = hen_thread_live(funcs, args, 32);
+		if (alive != 0) {
+			char line[96];
+			snprintf(line, sizeof(line), "hen: exit: mod code left mapped: %d thread(s) alive\n", alive);
+			hen_app_trace(line);
+		} else {
+			hen_release_mod_code();
+		}
+	}
 	release_thread_stacks();
 	log_file_flush();
 }

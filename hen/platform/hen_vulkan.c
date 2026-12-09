@@ -1,7 +1,9 @@
 // Dawn's Switch platform reaches a statically linked Vulkan driver through the
 // ICD entry point vk_icdGetInstanceProcAddr (src/dawn/native/vulkan/
-// VulkanFunctions.cpp). OunceVK exports the loader-style vkGetInstanceProcAddr
-// instead, which serves the same lookups.
+// VulkanFunctions.cpp). This file answers it as __wrap_vk_icdGetInstanceProcAddr
+// (-Wl,--wrap in CMakeLists.txt), through the loader-style vkGetInstanceProcAddr:
+// OunceVK from 20261123 defines vk_icdGetInstanceProcAddr itself, in the same
+// archive member as vkGetInstanceProcAddr, so a definition here would clash.
 //
 // The instance and device create/destroy calls are logged and tracked: the HEN
 // loader runs the next app (hbmenu) in the same process, and a Vulkan instance
@@ -161,7 +163,7 @@ static VKAPI_ATTR void VKAPI_CALL hen_vkDestroyDevice(VkDevice device, const VkA
 }
 
 static PFN_vkVoidFunction wrap(const char* name, PFN_vkVoidFunction real);
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hen_vkGetDeviceProcAddr(VkDevice device, const char* name) {
 	return wrap(name, s_getDeviceProcAddr(device, name));
@@ -216,7 +218,7 @@ static PFN_vkVoidFunction wrap(const char* name, PFN_vkVoidFunction real) {
 	}
 #endif
 	if (strcmp(name, "vkGetInstanceProcAddr") == 0) {
-		return (PFN_vkVoidFunction) vk_icdGetInstanceProcAddr;  // keep later lookups coming through here
+		return (PFN_vkVoidFunction) __wrap_vk_icdGetInstanceProcAddr;  // keep later lookups coming through here
 	}
 	if (strcmp(name, "vkGetDeviceProcAddr") == 0) {
 		s_getDeviceProcAddr = (PFN_vkGetDeviceProcAddr) real;
@@ -225,7 +227,7 @@ static PFN_vkVoidFunction wrap(const char* name, PFN_vkVoidFunction real) {
 	return real;
 }
 
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name) {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vk_icdGetInstanceProcAddr(VkInstance instance, const char* name) {
 	return wrap(name, vkGetInstanceProcAddr(instance, name));
 }
 

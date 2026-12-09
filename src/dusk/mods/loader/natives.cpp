@@ -5,6 +5,9 @@
 
 #include "dusk/data.hpp"
 #include "dusk/mods/log_buffer.hpp"
+#if defined(__SWITCH__)
+#include "dusk/switch_native_loader.hpp"
+#endif
 #include "dusk/mods/svc/registry.hpp"
 #include "dusk/utilities.hpp"
 
@@ -55,6 +58,12 @@ static constexpr std::string_view k_nativePlatform = "macos-x86_64"sv;
 #else
 static constexpr std::string_view k_nativePlatform = ""sv;
 #endif
+static constexpr std::string_view k_nativeLibName = "mod.so"sv;
+#elif defined(__SWITCH__)
+// Switch 2: mods ship lib/linux-aarch64 (this console's architecture), or lib/switch-arm64 when built for it;
+// switch_native_loader.cpp (the ELF loader) opens either.
+static constexpr std::string_view k_nativePlatform = "switch-arm64"sv;
+static constexpr std::string_view k_nativeCompatPlatform = "linux-aarch64"sv;
 static constexpr std::string_view k_nativeLibName = "mod.so"sv;
 #elif defined(__linux__)
 #if defined(__aarch64__)
@@ -124,9 +133,9 @@ struct NativeLocateFailure {
 
 using NativeLocateResult = std::variant<NativeRuntimeLocation, NativeLocateFailure>;
 
-NativeLocateResult locate_native_runtime(ModBundle& bundle) {
+NativeLocateResult locate_native_runtime(ModBundle& bundle, std::string_view platform = k_nativePlatform) {
     NativeRuntimeLocation result;
-    const std::string platformPrefix = fmt::format("{}{}/", k_nativeLibDir, k_nativePlatform);
+    const std::string platformPrefix = fmt::format("{}{}/", k_nativeLibDir, platform);
     const std::string nativeEntry = platformPrefix + std::string{k_nativeLibName};
     for (const auto& name : bundle.getFileNames()) {
         if (name.find('/') == std::string::npos && has_native_library_extension(name)) {
@@ -153,7 +162,7 @@ NativeLocateResult locate_native_runtime(ModBundle& bundle) {
             }
         }
 
-        if (!k_nativePlatform.empty() && name.starts_with(platformPrefix)) {
+        if (!platform.empty() && name.starts_with(platformPrefix)) {
             const std::string_view relativeName{
                 name.data() + platformPrefix.size(), name.size() - platformPrefix.size()};
             if (!utils::is_safe_resource_path(relativeName)) {
@@ -339,12 +348,21 @@ bool parse_meta(NativeMod& native, LoadedMod& mod) {
     return true;
 }
 
+#if defined(__SWITCH__)
+std::string s_lastOpenError;  // what the loader said when a library failed to open
+#endif
+
 std::string native_status_message(const NativeModStatus status) {
     switch (status) {
     case NativeModStatus::BuildDisabled:
         return "Code mods are disabled on this Dusklight build";
     case NativeModStatus::ModMissingPlatform:
+#if defined(__SWITCH__)
+        return fmt::format("Mod not supported on this platform (no {} or {} library)", k_nativePlatform,
+            k_nativeCompatPlatform);
+#else
         return fmt::format("Mod not supported on this platform ({})", k_nativePlatform);
+#endif
     case NativeModStatus::ApiVersionMismatch:
         // TODO: differentiate whether mod or Dusklight is out of date
         return "Mod ABI version mismatch";
@@ -439,7 +457,8 @@ void ModLoader::load_native(
             return;
         }
 
-        const std::string platformPrefix = fmt::format("{}{}/", k_nativeLibDir, k_nativePlatform);
+        // The folder the main library came from (not always this platform's own: Switch 2 takes linux-aarch64).
+        const std::string platformPrefix = fs::path{dllEntry}.parent_path().generic_string() + "/";
         for (const auto& entry : runtimeEntries) {
             if (!entry.starts_with(platformPrefix)) {
                 continue;
@@ -491,6 +510,9 @@ void ModLoader::load_native(
     } catch (const std::runtime_error& e) {
         log::write(mod.metadata.id, LOG_LEVEL_ERROR, "failed to open {}: {}",
             data::abbreviated_path_string(libPath), e.what());
+#if defined(__SWITCH__)
+        s_lastOpenError = e.what();
+#endif
         return;
     }
 
@@ -530,7 +552,19 @@ void ModLoader::load_native(
 }
 
 bool ModLoader::load_native_if_present(LoadedMod& mod) {
-    const auto result = locate_native_runtime(*mod.bundle);
+    auto result = locate_native_runtime(*mod.bundle);
+#if defined(__SWITCH__)
+    if (const auto* found = std::get_if<NativeRuntimeLocation>(&result); found && found->entry.empty()) {
+        if (auto compat = locate_native_runtime(*mod.bundle, k_nativeCompatPlatform);
+            std::holds_alternative<NativeRuntimeLocation>(compat) &&
+            !std::get<NativeRuntimeLocation>(compat).entry.empty())
+        {
+            log::write(mod.metadata.id, LOG_LEVEL_INFO, "no {} library; using {}", k_nativePlatform,
+                k_nativeCompatPlatform);
+            result = std::move(compat);
+        }
+    }
+#endif
     if (const auto* failure = std::get_if<NativeLocateFailure>(&result)) {
         mod.nativeStatus = failure->status;
         log::write(mod.metadata.id, LOG_LEVEL_ERROR, "{}", failure->logMessage);
@@ -552,7 +586,31 @@ bool ModLoader::load_native_if_present(LoadedMod& mod) {
     }
 
     mod.nativeStatus = NativeModStatus::Unknown;
+#if defined(__SWITCH__)
+    // A mod that crashed a previous boot is not loaded again until the player enables it again (boot_guard.hpp);
+    // the step that maps it is marked like the ones that run its code.
+    auto* bootGuard = switchelf::boot_guard();
+    if (std::string why; bootGuard != nullptr && bootGuard->quarantined(mod.metadata.id, &why)) {
+        log::write(mod.metadata.id, LOG_LEVEL_ERROR, "quarantined: {}", why);
+        fail_mod(mod, MOD_ERROR,
+            "Disabled after a crash: " + why + " To try it again: turn it off and back on, then restart.");
+        return false;
+    }
+    s_lastOpenError.clear();
+    if (bootGuard != nullptr) {
+        bootGuard->enter(mod.metadata.id, guard::Stage::Load);
+    }
     load_native(mod, native.entry, native.runtimeEntries);
+    if (bootGuard != nullptr) {
+        bootGuard->leave();
+    }
+    if (mod.nativeStatus != NativeModStatus::Loaded && !s_lastOpenError.empty()) {
+        fail_mod(mod, MOD_ERROR, s_lastOpenError);
+        return false;
+    }
+#else
+    load_native(mod, native.entry, native.runtimeEntries);
+#endif
     if (mod.nativeStatus != NativeModStatus::Loaded) {
         fail_mod(mod, MOD_ERROR, native_status_message(mod.nativeStatus));
         return false;

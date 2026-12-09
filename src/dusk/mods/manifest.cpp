@@ -3,6 +3,7 @@
 #endif
 
 #include "manifest.hpp"
+#include "abi_tags.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -13,6 +14,15 @@
 #include <zstd.h>
 
 #include <borealis/log.hpp>
+
+#if defined(__SWITCH__) && DUSK_CODE_MODS
+#include "dusk/switch_builtin_mods.hpp"
+#endif
+#if defined(__SWITCH__)
+#include <cstdio>
+// libnx's crt0: the first byte of the image, where the NRO header lives.
+extern "C" char _start[];
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -219,6 +229,20 @@ bool running_image_identity(std::vector<uint8_t>& outId, uintptr_t& outBase) {
         &ctx);
     outBase = ctx.base;
     return ctx.found;
+#elif defined(__SWITCH__)
+    // aleks2 (H37): the NRO header elf2nro wrote over the start of the image (_start + 0x10,
+    // "NRO0") carries the ELF's GNU build id at +0x30, zero-padded to 32 bytes. switch.specs
+    // links with --build-id=sha1, so it is the first 20 bytes -- what symgen recorded.
+    const auto* image = reinterpret_cast<const uint8_t*>(_start);
+    if (std::memcmp(image + 0x10, "NRO0", 4) != 0) {
+        return false;
+    }
+    const uint8_t* id = image + 0x40;
+    constexpr size_t kSha1 = 20;
+    const bool padded = std::all_of(id + kSha1, id + 32, [](uint8_t b) { return b == 0; });
+    outId.assign(id, id + (padded ? kSha1 : 32));
+    outBase = reinterpret_cast<uintptr_t>(_start);
+    return true;
 #else
     (void)outId;
     (void)outBase;
@@ -237,6 +261,44 @@ std::string hex_string(const uint8_t* data, size_t len) {
     return out;
 }
 
+#if defined(__SWITCH__) && DUSK_CODE_MODS
+// aleks2 (H36): the Switch build embeds no manifest (symgen and the build id it keys on
+// are not part of this build), but every mod is linked into the same executable, so the
+// names the built-in mods ask for were resolved by the linker into a table instead
+// (switch_builtin_mods.hpp). Said once at startup, with every name the link did not have,
+// because a hook that cannot resolve fails its mod's initialisation.
+void log_builtin_symbols() {
+    size_t total = 0;
+    size_t missing = 0;
+    for (const auto* entry = loader::detail::kBuiltinSymbols; entry->name != nullptr; entry++) {
+        total++;
+        if (entry->address == nullptr) {
+            missing++;
+            Log.warn("link-time symbol table: '{}' is not in this build", entry->name);
+        }
+    }
+    Log.info("no symbol manifest on Switch; link-time symbol table: {} name(s), {} missing", total,
+        missing);
+}
+
+ResolveStatus resolve_builtin(const char* name, void** outAddr, HookSymbolFlags* outFlags) {
+    const auto* entry = loader::builtin_symbol(name != nullptr ? name : "");
+    if (entry == nullptr) {
+        return ResolveStatus::Unavailable;
+    }
+    if (entry->address == nullptr) {
+        return ResolveStatus::NotFound;
+    }
+    *outAddr = const_cast<void*>(entry->address);
+    if (outFlags != nullptr) {
+        *outFlags = entry->code ? HOOK_SYMBOL_CODE : HOOK_SYMBOL_DATA;
+    }
+    return ResolveStatus::Ok;
+}
+#endif
+
+void adopt(const uint8_t* blob, size_t blobLen, const std::vector<uint8_t>& imageId, uintptr_t imageBase);
+
 }  // namespace
 
 void initialize() {
@@ -250,7 +312,14 @@ void initialize() {
         return;
     }
     if (s_symdbDescriptor.rva == 0) {
+#if defined(__SWITCH__) && DUSK_CODE_MODS
+        log_builtin_symbols();
+#endif
+#if defined(__SWITCH__)
+        Log.info("symbol manifest: romfs:/dusklight.symdb, read when a native mod first needs it");
+#else
         Log.info("no symbol manifest embedded; by-name resolution unavailable");
+#endif
         return;
     }
 
@@ -261,17 +330,25 @@ void initialize() {
         return;
     }
 
-    const auto* blob = reinterpret_cast<const uint8_t*>(imageBase + s_symdbDescriptor.rva);
-    const auto blobLen = static_cast<size_t>(s_symdbDescriptor.size);
+    adopt(reinterpret_cast<const uint8_t*>(imageBase + s_symdbDescriptor.rva),
+        static_cast<size_t>(s_symdbDescriptor.size), imageId, imageBase);
+}
+
+namespace {
+
+// Validates a manifest blob against the running image and, if it is this image's, makes it the
+// one resolve() answers from. The embedded manifest (desktop) and the RomFS one (Switch) both
+// come through here.
+void adopt(const uint8_t* blob, size_t blobLen, const std::vector<uint8_t>& imageId, uintptr_t imageBase) {
     if (blobLen < sizeof(Header)) {
-        Log.error("embedded symbol manifest is truncated ({} bytes)", blobLen);
+        Log.error("symbol manifest is truncated ({} bytes)", blobLen);
         return;
     }
 
     Header header{};
     std::memcpy(&header, blob, sizeof(header));
     if (std::memcmp(header.magic, kMagic, sizeof(kMagic)) != 0 || header.version != kVersion) {
-        Log.error("embedded symbol manifest has wrong magic/version");
+        Log.error("symbol manifest has wrong magic/version");
         return;
     }
     const auto compression = static_cast<Compression>(header.compression);
@@ -281,7 +358,7 @@ void initialize() {
         header.uncompressedLen > std::numeric_limits<size_t>::max() ||
         (compression == Compression::None && header.compressedLen != header.uncompressedLen))
     {
-        Log.error("embedded symbol manifest is malformed");
+        Log.error("symbol manifest is malformed");
         return;
     }
 
@@ -290,7 +367,7 @@ void initialize() {
     if (imageId.size() != header.buildIdLen ||
         std::memcmp(imageId.data(), header.buildId, imageId.size()) != 0)
     {
-        Log.error("embedded symbol manifest is stale: built for {}, running image is {}",
+        Log.error("symbol manifest is stale: built for {}, running image is {}",
             hex_string(header.buildId, header.buildIdLen),
             hex_string(imageId.data(), imageId.size()));
         return;
@@ -307,12 +384,12 @@ void initialize() {
         const size_t decompressedLen =
             ZSTD_decompress(data.data(), data.size(), storedPayload, compressedLen);
         if (ZSTD_isError(decompressedLen)) {
-            Log.error("failed to decompress embedded symbol manifest: {}",
+            Log.error("failed to decompress the symbol manifest: {}",
                 ZSTD_getErrorName(decompressedLen));
             return;
         }
         if (decompressedLen != data.size()) {
-            Log.error("embedded symbol manifest decompressed to {} bytes, expected {}",
+            Log.error("symbol manifest decompressed to {} bytes, expected {}",
                 decompressedLen, data.size());
             return;
         }
@@ -320,7 +397,7 @@ void initialize() {
 
     const uint64_t entriesEnd = uint64_t{header.entryCount} * sizeof(Entry);
     if (entriesEnd > data.size()) {
-        Log.error("decompressed embedded symbol manifest is malformed");
+        Log.error("decompressed symbol manifest is malformed");
         return;
     }
 
@@ -345,6 +422,40 @@ void initialize() {
         hex_string(header.buildId, header.buildIdLen));
 }
 
+#if defined(__SWITCH__)
+// aleks2 (H37): romfs:/dusklight.symdb, made after the link by SymbolManifestSwitch.cmake.
+// Read on first need -- a name the link-time table of the built-in mods does not have, which
+// only a native mod loaded at run time asks for -- so a session without one never pays for it.
+void load_switch_manifest() {
+    static bool s_tried = false;
+    if (s_tried) {
+        return;
+    }
+    s_tried = true;
+    std::vector<uint8_t> imageId;
+    uintptr_t imageBase = 0;
+    if (!running_image_identity(imageId, imageBase)) {
+        Log.error("no NRO header to take the build id from; by-name resolution unavailable");
+        return;
+    }
+    std::FILE* file = std::fopen("romfs:/dusklight.symdb", "rb");
+    if (file == nullptr) {
+        Log.warn("no romfs:/dusklight.symdb in this NRO (built with ALEKS2_SYMBOL_MANIFEST=OFF?); "
+                 "native mods cannot hook by name");
+        return;
+    }
+    std::vector<uint8_t> blob;
+    uint8_t chunk[64 * 1024];
+    for (size_t n; (n = std::fread(chunk, 1, sizeof chunk, file)) > 0;) {
+        blob.insert(blob.end(), chunk, chunk + n);
+    }
+    std::fclose(file);
+    adopt(blob.data(), blob.size(), imageId, imageBase);
+}
+#endif
+
+}  // namespace
+
 bool available() {
     return s_state.loaded;
 }
@@ -360,6 +471,17 @@ const std::vector<uint8_t>& image_build_id() {
 }
 
 ResolveStatus resolve(const char* name, void** outAddr, HookSymbolFlags* outFlags) {
+#if defined(__SWITCH__) && DUSK_CODE_MODS
+    // The built-in mods' names were resolved by the linker; anything else is for the manifest.
+    if (const auto builtin = resolve_builtin(name, outAddr, outFlags);
+        builtin != ResolveStatus::Unavailable)
+    {
+        return builtin;
+    }
+#endif
+#if defined(__SWITCH__)
+    load_switch_manifest();
+#endif
     if (!s_state.loaded) {
         return ResolveStatus::Unavailable;
     }
@@ -391,7 +513,24 @@ ResolveStatus resolve(const char* name, void** outAddr, HookSymbolFlags* outFlag
         }
         return ResolveStatus::Ok;
     }
-    return ResolveStatus::NotFound;
+    // aleks2 (1.0.2): a name that differs only in its [abi:...] tags (abi_tags.hpp).
+    const int64_t index = abi_tags::find_ignoring_tags(name, s_state.entryCount,
+        [](uint32_t i) {
+            const Entry& entry = s_state.entries[i];
+            return entry.nameOff < s_state.stringsLen ? s_state.strings + entry.nameOff : nullptr;
+        },
+        [](uint32_t i) { return s_state.entries[i].rva; });
+    if (index == abi_tags::kNone) {
+        return ResolveStatus::NotFound;
+    }
+    if (index == abi_tags::kAmbiguous || (s_state.entries[index].flags & kFlagDupName) != 0) {
+        return ResolveStatus::Ambiguous;
+    }
+    *outAddr = reinterpret_cast<void*>(s_state.imageBase + s_state.entries[index].rva);
+    if (outFlags != nullptr) {
+        *outFlags = s_state.entries[index].flags;
+    }
+    return ResolveStatus::Ok;
 }
 
 bool has_inline_sites(const void* addr, const char** outName) {
@@ -408,6 +547,28 @@ bool has_inline_sites(const void* addr, const char** outName) {
         *outName = s_state.strings + it->second;
     }
     return true;
+}
+
+// V1-rc16: the name of the code symbol at exactly `addr`, for reports (the hook statistics print game targets hooked
+// by address as names instead of raw pointers): a display name when the address has one. A linear scan with no table
+// kept -- a few lookups every 30 s cost far less than a sorted copy of the manifest held in memory.
+const char* name_at(const void* addr) {
+    if (!s_state.loaded) {
+        return nullptr;
+    }
+    const auto rva = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(addr) - s_state.imageBase);
+    const char* found = nullptr;
+    for (uint32_t i = 0; i < s_state.entryCount; ++i) {
+        const Entry& e = s_state.entries[i];
+        if (e.rva != rva || (e.flags & kFlagCode) == 0 || e.nameOff >= s_state.stringsLen) {
+            continue;
+        }
+        found = s_state.strings + e.nameOff;
+        if ((e.flags & kFlagDisplay) != 0) {
+            break;
+        }
+    }
+    return found;
 }
 
 }  // namespace dusk::mods::manifest
